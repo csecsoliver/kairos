@@ -16,13 +16,25 @@ struct Conv {
 
 pub struct Antigravity {
     roots: Vec<PathBuf>,
+    list: fn(&Path, &mut Vec<PathBuf>),
+    wants: fn(&Path, &Path) -> bool,
+    fallback_workspace: Option<fn(&str) -> Option<PathBuf>>,
     tail: Option<Tail>,
     convs: HashMap<PathBuf, Conv>,
 }
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { roots, tail: None, convs: HashMap::new() }
+        Antigravity::with(roots, list, wants, None)
+    }
+
+    pub(crate) fn with(
+        roots: Vec<PathBuf>,
+        list: fn(&Path, &mut Vec<PathBuf>),
+        wants: fn(&Path, &Path) -> bool,
+        fallback_workspace: Option<fn(&str) -> Option<PathBuf>>,
+    ) -> Antigravity {
+        Antigravity { roots, list, wants, fallback_workspace, tail: None, convs: HashMap::new() }
     }
 }
 
@@ -38,7 +50,7 @@ fn slug(name: &str) -> String {
     name.to_lowercase().replace(['(', ')'], "").split_whitespace().collect::<Vec<_>>().join("-")
 }
 
-fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
+fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64, fallback_workspace: Option<fn(&str) -> Option<PathBuf>>) -> Option<Use> {
     let said = |k: &str, v: &str| e.get(k).and_then(Value::as_str) == Some(v);
     // Only the person's own input step: a file or tool output (Kairos's own source, say) can quote the same words.
     if let Some(m) = e.get("content").and_then(Value::as_str).filter(|_| said("type", "USER_INPUT") && said("source", "USER_EXPLICIT")).and_then(selected_model) {
@@ -60,7 +72,7 @@ fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
     };
     if conv.cwd.is_none() && !conv.looked {
         conv.looked = true;
-        conv.cwd = workspace(root, &id);
+        conv.cwd = workspace(root, &id).or_else(|| fallback_workspace.and_then(|f| f(&id)));
     }
     let key = format!("antigravity:{}:{id}:{}", root.display(), e.get("step_index").and_then(Value::as_i64)?);
     keep(Use { ts: ts(e)?, harness: "antigravity", model: conv.model.clone()?, cwd: conv.cwd.clone(), key, n }, since)
@@ -68,7 +80,7 @@ fn step(conv: &mut Conv, log: &Path, e: &Value, since: f64) -> Option<Use> {
 
 impl Reader for Antigravity {
     fn read(&mut self, since: f64) -> Vec<Use> {
-        let roots = &self.roots;
+        let (roots, list, wants, fallback) = (&self.roots, self.list, self.wants, self.fallback_workspace);
         let tail = self.tail.get_or_insert_with(|| tail_since(Tail::with(roots.clone(), list, wants), since));
         let convs = &mut self.convs;
         convs.values_mut().filter(|c| c.cwd.is_none()).for_each(|c| c.looked = false);
@@ -78,7 +90,7 @@ impl Reader for Antigravity {
                 return;
             }
             let Ok(e) = serde_json::from_str::<Value>(line) else { return };
-            out.extend(step(convs.entry(path.to_path_buf()).or_default(), path, &e, since));
+            out.extend(step(convs.entry(path.to_path_buf()).or_default(), path, &e, since, fallback));
         });
         self.convs.retain(|p, _| p.exists());
         out
@@ -167,5 +179,22 @@ mod tests {
     fn model_names_from_the_picker_match_the_steps() {
         assert_eq!(slug("Gemini 3.8 Flash (High)"), "gemini-3.8-flash-high");
         assert_eq!(slug("Gemini 3.1 Pro"), "gemini-3.1-pro");
+    }
+
+    #[test]
+    fn reads_steps_from_t3_code_acp_layout() {
+        use crate::sources::t3code;
+
+        let root = dir("agy-t3-acp");
+        let acp = root.join("abcd1234/antigravity-acp");
+        let t = log(&acp, "c1");
+        write(&t, &step(1, "2026-11-24T09:32:45Z", Some("gemini-3.8-flash-high"), (500, 120, 2000)));
+        write(&acp.join("cache/last_conversations.json"), r#"{"/w/p":"c1"}"#);
+        let got = Antigravity::with(vec![root.clone()], t3code::antigravity_list, t3code::antigravity_wants, None).read(SINCE);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].n, Counts { input: 500, output: 120, cache_read: 2000, cache_write: 0 });
+        assert_eq!((got[0].harness, got[0].model.as_str()), ("antigravity", "gemini-3.8-flash-high"));
+        assert_eq!(got[0].cwd.as_deref(), Some(Path::new("/w/p")));
+        let _ = fs::remove_dir_all(&root);
     }
 }

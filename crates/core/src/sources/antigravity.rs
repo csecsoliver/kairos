@@ -28,8 +28,8 @@ pub fn default_roots() -> Vec<PathBuf> {
     ["antigravity", "antigravity-cli", "antigravity-ide"].iter().map(|p| home.join(".gemini").join(p)).collect()
 }
 
-pub(crate) fn list(root: &Path, files: &mut Vec<PathBuf>) {
-    for e in fs::read_dir(root.join("brain")).into_iter().flatten().flatten() {
+pub(crate) fn list_brain(brain: &Path, files: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(brain).into_iter().flatten().flatten() {
         let p = e.path().join(TRANSCRIPT);
         if p.is_file() {
             files.push(p);
@@ -37,9 +37,26 @@ pub(crate) fn list(root: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
+pub(crate) fn is_transcript(rel: &Path) -> bool {
+    if rel.components().count() != 4 {
+        return false;
+    }
+    if cfg!(windows) {
+        let got = rel.components().skip(1).map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        let want = Path::new(TRANSCRIPT).components().map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase());
+        got.eq(want)
+    } else {
+        rel.ends_with(TRANSCRIPT)
+    }
+}
+
+pub(crate) fn list(root: &Path, files: &mut Vec<PathBuf>) {
+    list_brain(&root.join("brain"), files);
+}
+
 // brain/<conversation>/.system_generated/logs/transcript.jsonl
 pub(crate) fn wants(root: &Path, p: &Path) -> bool {
-    p.strip_prefix(root.join("brain")).is_ok_and(|rest| rest.components().count() == 4 && rest.ends_with(TRANSCRIPT))
+    p.strip_prefix(root.join("brain")).is_ok_and(is_transcript)
 }
 
 pub(crate) fn ts(e: &Value) -> Option<f64> {
@@ -51,9 +68,35 @@ pub(crate) fn ts(e: &Value) -> Option<f64> {
 fn request(content: &str) -> &str {
     let Some(i) = content.find("<USER_REQUEST>") else { return content };
     let rest = &content[i + "<USER_REQUEST>".len()..];
-    let end = rest.find("</USER_REQUEST>").or_else(|| rest.find("<ADDITIONAL_METADATA>")).unwrap_or(rest.len());
+    let end = rest.rfind("</USER_REQUEST>").or_else(|| rest.find("<ADDITIONAL_METADATA>")).unwrap_or(rest.len());
     &rest[..end]
 }
+
+/// Hooks for an external app (like T3 Code) that runs Antigravity in its own data directory and wraps prompts.
+pub(crate) trait Host: Send {
+    fn name(&self) -> &'static str {
+        "antigravity"
+    }
+    fn unwrap_prompt<'a>(&self, req: &'a str) -> &'a str {
+        req
+    }
+    fn allow_prompt(&mut self, _session: &str, _ts: f64, _req: &str) -> bool {
+        true
+    }
+    fn workspace(&self, _session: &str) -> Option<PathBuf> {
+        None
+    }
+    fn ignore_cwd(&self, _path: &Path) -> bool {
+        false
+    }
+    fn save(&self) -> Value {
+        Value::Null
+    }
+    fn restore(&mut self, _state: &Value) {}
+}
+
+struct Direct;
+impl Host for Direct {}
 
 // "The user changed setting `Model Selection` from A to B. ..." The person's own words come first and may quote anything.
 pub(crate) fn selected_model(content: &str) -> Option<String> {
@@ -219,17 +262,17 @@ impl Conv {
         }
     }
 
-    fn init(&mut self, path: &Path) {
+    fn init(&mut self, path: &Path, host: &dyn Host) {
         self.known = true;
         let mut up = path.ancestors();
         self.id = up.nth(3).and_then(Path::file_name).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         self.root = up.nth(1).map(Path::to_path_buf).unwrap_or_default();
-        self.refresh();
+        self.refresh(host);
     }
 
     // Subagents are their own conversations whose first USER_INPUT is the parent's delegated task.
     // The markers can appear a moment after the transcript, so look again before every prompt.
-    fn refresh(&mut self) {
+    fn refresh(&mut self, host: &dyn Host) {
         if self.root.as_os_str().is_empty() || self.sub {
             return;
         }
@@ -239,7 +282,8 @@ impl Conv {
             self.cwd = s
                 .and_then(|s| s.workspace)
                 .or_else(|| workspace_from_cache(&self.root, &self.id))
-                .or_else(|| workspace_from_history(&self.root, &self.id));
+                .or_else(|| workspace_from_history(&self.root, &self.id))
+                .or_else(|| host.workspace(&self.id));
         }
     }
 
@@ -263,7 +307,7 @@ impl Conv {
     }
 
     // Projects for conversations no index knows: the first working directory or absolute path a tool names.
-    fn guess_cwd(&mut self, call: &Value) {
+    fn guess_cwd(&mut self, call: &Value, host: &dyn Host) {
         if self.cwd.is_some() {
             return;
         }
@@ -271,7 +315,7 @@ impl Conv {
         let found = arg("Cwd").or_else(|| arg("DirectoryPath")).or_else(|| {
             ["TargetFile", "AbsolutePath", "Path"].iter().find_map(|k| arg(k)).and_then(|p| p.parent().map(Path::to_path_buf))
         });
-        if let Some(p) = found.filter(|p| p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".gemini")) {
+        if let Some(p) = found.filter(|p| p.is_absolute() && !p.components().any(|c| c.as_os_str() == ".gemini") && !host.ignore_cwd(p)) {
             self.cwd = Some(p);
         }
     }
@@ -390,7 +434,7 @@ fn created(c: &mut Conv, rest: &str, ts: f64, out: &mut Vec<Found>) {
     }
 }
 
-fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
+fn feed(c: &mut Conv, e: &Value, host: &mut dyn Host, out: &mut Vec<Found>) {
     let Some(created) = ts(e) else { return };
     let source = e.get("source").and_then(Value::as_str).unwrap_or("");
     let ty = e.get("type").and_then(Value::as_str).unwrap_or("");
@@ -406,19 +450,23 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
         if !done {
             return;
         }
-        c.refresh();
+        c.refresh(host);
         let last = c.last_ts;
         c.close(last.min(ts), out);
         c.waiting.clear();
-        if c.sub || !typed(&c.root, ts) {
-            return;
-        }
         let content = e.get("content").and_then(Value::as_str).unwrap_or("");
         if let Some(m) = selected_model(content) {
             c.model = Some(m);
         }
-        let (words, pasted) = prompt_stats(request(content));
-        let shape = Some(prompt_shape(request(content)));
+        if c.sub || !typed(&c.root, ts) {
+            return;
+        }
+        let req = host.unwrap_prompt(request(content));
+        if !host.allow_prompt(&c.id, ts, req) {
+            return;
+        }
+        let (words, pasted) = prompt_stats(req);
+        let shape = Some(prompt_shape(req));
         if words == 0 {
             return;
         }
@@ -432,7 +480,7 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
         out.push(Found {
             ts,
             cwd: c.cwd.clone(),
-            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, request(content)) },
+            kind: Kind::Prompt { words, pasted, model: c.model.clone(), session: c.id.clone(), shape, version: version(&c.root), via: None, permissions: None, text_hash: prompt_hash(&c.id, req) },
         });
         return;
     }
@@ -458,7 +506,7 @@ fn feed(c: &mut Conv, e: &Value, out: &mut Vec<Found>) {
     let mut finished = calls.is_empty();
     for call in calls {
         let name = call.get("name").and_then(Value::as_str).unwrap_or("");
-        c.guess_cwd(call);
+        c.guess_cwd(call, host);
         if name == "finish" {
             finished = true;
         }
@@ -488,12 +536,17 @@ pub struct Antigravity {
     tail: Tail,
     convs: HashMap<PathBuf, Conv>,
     models: HashMap<PathBuf, String>,
+    host: Box<dyn Host>,
     watching: bool,
 }
 
 impl Antigravity {
     pub fn new(roots: Vec<PathBuf>) -> Antigravity {
-        Antigravity { tail: Tail::with(roots, list, wants), convs: HashMap::new(), models: HashMap::new(), watching: false }
+        Antigravity::with_host(Tail::with(roots, list, wants), Box::new(Direct))
+    }
+
+    pub(crate) fn with_host(tail: Tail, host: Box<dyn Host>) -> Antigravity {
+        Antigravity { tail, convs: HashMap::new(), models: HashMap::new(), host, watching: false }
     }
 }
 
@@ -503,6 +556,10 @@ impl Source for Antigravity {
     }
 
     fn name(&self) -> &'static str {
+        self.host.name()
+    }
+
+    fn harness(&self) -> &'static str {
         "antigravity"
     }
 
@@ -525,7 +582,7 @@ impl Source for Antigravity {
         for (path, c) in self.convs.iter_mut().filter(|(_, c)| !c.pending.is_empty()) {
             if !c.known {
                 c.model = self.models.get(path).cloned();
-                c.init(path);
+                c.init(path, &*self.host);
             }
             c.pending.sort_by_key(|e| e.get("step_index").and_then(Value::as_i64).unwrap_or(i64::MAX));
             // Several lines read at once can't have been done after the step that follows them began.
@@ -537,7 +594,7 @@ impl Source for Antigravity {
             let n = c.pending.iter().position(|e| ts(e).is_some_and(|t| t > ready)).unwrap_or(c.pending.len());
             let steps: Vec<Value> = c.pending.drain(..n).collect();
             for e in &steps {
-                feed(c, e, &mut out);
+                feed(c, e, &mut *self.host, &mut out);
             }
             if let Some(m) = &c.model {
                 self.models.insert(path.clone(), m.clone());
@@ -563,6 +620,10 @@ impl Source for Antigravity {
             .map(|(p, c)| (p.to_string_lossy().into_owned(), c.save()))
             .collect();
         state["convs"] = Value::Object(convs);
+        let host = self.host.save();
+        if !host.is_null() {
+            state["host"] = host;
+        }
         state
     }
 
@@ -576,6 +637,9 @@ impl Source for Antigravity {
         for (p, c) in state.get("convs").and_then(Value::as_object).into_iter().flatten() {
             self.convs.insert(PathBuf::from(p), Conv::load(c));
         }
+        if let Some(host) = state.get("host") {
+            self.host.restore(host);
+        }
     }
 }
 
@@ -587,7 +651,7 @@ mod tests {
         let mut c = Conv { id: "c1".into(), cwd: Some(PathBuf::from("/w/p")), ..Conv::default() };
         let mut out = Vec::new();
         for l in lines {
-            feed(&mut c, &serde_json::from_str(l).unwrap(), &mut out);
+            feed(&mut c, &serde_json::from_str(l).unwrap(), &mut Direct, &mut out);
         }
         out
     }
@@ -930,7 +994,7 @@ mod tests {
         let mut c = Conv { id: "sub1".into(), cwd: Some(PathBuf::from("/w/p")), sub: true, ..Conv::default() };
         let mut out = Vec::new();
         for l in [diff_step(3, "replace_file_content", "/w/p/a.rs", "@@ -1 +1 @@\n-a\n+b\n")] {
-            feed(&mut c, &serde_json::from_str(&l).unwrap(), &mut out);
+            feed(&mut c, &serde_json::from_str(&l).unwrap(), &mut Direct, &mut out);
         }
         assert_eq!(work(&out), ["sub1 /w/p/a.rs +1 -1"]);
     }

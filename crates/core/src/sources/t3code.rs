@@ -1,35 +1,77 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
+use serde_json::{json, Map, Value};
 
-// T3 Code runs Claude Code through the SDK, so the transcript shows one kind of prompt whether a person typed it in the
-// app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's own store says which:
-// each message has `createdBy` (user, agent, system) and `creationSource` (web, mobile, mcp, provider, server), and each
-// user message is a turn item stamped when it was sent, before Claude Code writes it down.
+use super::{antigravity, Source, Tail};
+use crate::project::{same_path, strip_base};
+
+// T3 Code runs Claude Code and Antigravity through SDK/ACP, so the transcript shows one kind of prompt whether a person
+// typed it in the app or an agent, the `t3 thread` command, a scheduled task or T3 Code itself sent it. T3 Code's own
+// store says which: each message has `createdBy` (user, agent, system) and `creationSource` (web, mobile, mcp, provider,
+// server), and each user message is a turn item stamped when it was sent.
+
+fn dedup_homes(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut resolved: Vec<PathBuf> = Vec::new();
+    for p in paths {
+        let key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if resolved.iter().any(|r| same_path(r, &key)) {
+            continue;
+        }
+        resolved.push(key);
+        out.push(p);
+    }
+    out
+}
 
 // $T3CODE_HOME, else ~/.t3 on every system (apps/desktop DesktopStatePaths, apps/server config.ts).
+pub(crate) fn homes() -> Vec<PathBuf> {
+    let mut list: Vec<PathBuf> = std::env::var_os("T3CODE_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).into_iter().collect();
+    list.extend(dirs::home_dir().map(|h| h.join(".t3")));
+    dedup_homes(list)
+}
+
 pub fn default_dbs() -> Vec<PathBuf> {
-    let mut homes: Vec<PathBuf> = std::env::var_os("T3CODE_HOME").filter(|h| !h.is_empty()).map(PathBuf::from).into_iter().collect();
-    homes.extend(dirs::home_dir().map(|h| h.join(".t3")));
-    homes.into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
+    homes().into_iter().map(|h| h.join("userdata").join("statev2.sqlite")).collect()
 }
 
 // The app's projects, as (title, folder). Since 0.1.10 the window is titled after the open thread and its project.
-pub fn projects(dbs: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let read = |db: &PathBuf| -> Option<Vec<(String, PathBuf)>> {
-        if !db.exists() {
-            return None;
-        }
-        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-        conn.busy_timeout(Duration::from_millis(250)).ok()?;
-        let mut stmt = conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL").ok()?;
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?)))).ok()?;
-        rows.collect::<Result<_, _>>().ok()
+// Returns `None` when any existing store could not be read, so callers don't cache an empty or partial list.
+pub fn try_projects(dbs: &[PathBuf]) -> Option<Vec<(String, PathBuf)>> {
+    let read = |db: &Path| -> Result<Vec<(String, PathBuf)>, rusqlite::Error> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        let mut stmt = match conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL AND archived_at IS NULL") {
+            Ok(stmt) => stmt,
+            Err(e) if e.to_string().contains("archived_at") => {
+                conn.prepare("SELECT title, workspace_root FROM projection_projects WHERE deleted_at IS NULL")?
+            }
+            Err(e) => return Err(e),
+        };
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, PathBuf::from(r.get::<_, String>(1)?))))?;
+        rows.collect()
     };
-    dbs.iter().filter_map(read).flatten().collect()
+    let mut out = Vec::new();
+    let mut failed = false;
+    for db in dbs {
+        if !db.exists() {
+            continue;
+        }
+        match read(db) {
+            Ok(projects) => out.extend(projects),
+            Err(_) => failed = true,
+        }
+    }
+    (!failed).then_some(out)
+}
+
+pub fn projects(dbs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    try_projects(dbs).unwrap_or_default()
 }
 
 /// The folder of the project a T3 Code window title names: `project / thread`, or `thread - project` (after a status
@@ -83,56 +125,100 @@ impl T3Code {
         T3Code { dbs, unknown: HashSet::new() }
     }
 
-    /// Whether the prompt Claude Code got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
+    /// Whether the prompt an agent got at `ts` in `session` is one a person typed in the T3 Code app. `after` is the
     /// prompt before it in the session. `None` when T3 Code's store does not say: no store, a layout this does not
-    /// know, or a session it never heard of.
+    /// know, a transient read error, or a session it never heard of.
     pub fn typed(&mut self, session: &str, after: Option<f64>, ts: f64) -> Option<bool> {
         if self.unknown.contains(session) {
             return None;
         }
         let fresh = SystemTime::now().duration_since(UNIX_EPOCH).is_ok_and(|now| now.as_secs_f64() - ts < FRESH_SECS);
+        let mut failed = false;
         for attempt in 0..TRIES {
-            if let Some(items) = self.dbs.iter().find_map(|db| items(db, session)) {
-                return verdict(&items, after, ts);
+            failed = false;
+            for db in &self.dbs {
+                match items(db, session) {
+                    Lookup::Found(items) => return verdict(&items, after, ts),
+                    Lookup::Missing => {}
+                    Lookup::Failed => failed = true,
+                }
             }
             if !fresh || attempt + 1 == TRIES || !self.dbs.iter().any(|db| db.exists()) {
                 break;
             }
             thread::sleep(WAIT);
         }
-        self.unknown.insert(session.to_string());
+        // Only cache a miss when every existing store was actually readable.
+        if !failed {
+            self.unknown.insert(session.to_string());
+        }
         None
     }
 }
 
-// The user messages T3 Code sent into the Claude Code session `session`, oldest first. `None` when it has no such session.
-fn items(db: &Path, session: &str) -> Option<Vec<Item>> {
+enum Lookup {
+    Found(Vec<Item>),
+    Missing,
+    Failed,
+}
+
+// The user messages T3 Code sent into the provider session `session`, oldest first.
+fn items(db: &Path, session: &str) -> Lookup {
     if !db.exists() {
-        return None;
+        return Lookup::Missing;
     }
-    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-    conn.busy_timeout(Duration::from_millis(250)).ok()?;
-    let mut stmt = conn.prepare(ITEMS).ok()?;
-    let rows = stmt
-        .query_map([session], |r| {
+    let read = || -> Result<Lookup, rusqlite::Error> {
+        let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+        conn.busy_timeout(Duration::from_millis(250))?;
+        let mut stmt = conn.prepare(ITEMS)?;
+        let rows = stmt.query_map([session], |r| {
             Ok((r.get::<_, Option<f64>>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, Option<String>>(3)?))
-        })
-        .ok()?;
-    let mut known = false;
-    let mut out = Vec::new();
-    for row in rows {
-        let (at, by, source, other) = row.ok()?;
-        known = true;
-        // A provider thread with no user message yet comes back as one row of nulls.
-        let Some(at) = at else { continue };
-        let typed = match (by.as_deref(), source.as_deref()) {
-            (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
-            _ => None,
-        };
-        out.push(Item { at, typed });
+        })?;
+        let mut known = false;
+        let mut out = Vec::new();
+        for row in rows {
+            let (at, by, source, other) = row?;
+            known = true;
+            // A provider thread with no user message yet comes back as one row of nulls.
+            let Some(at) = at else { continue };
+            let typed = match (by.as_deref(), source.as_deref()) {
+                (Some(by), Some(source)) => Some(by == "user" && source == "web" && other.is_none()),
+                _ => None,
+            };
+            out.push(Item { at, typed });
+        }
+        out.sort_by(|a, b| a.at.total_cmp(&b.at));
+        Ok(if known { Lookup::Found(out) } else { Lookup::Missing })
+    };
+    read().unwrap_or(Lookup::Failed)
+}
+
+const WORKSPACE: &str = "
+    SELECT COALESCE(NULLIF(json_extract(t.payload_json, '$.worktreePath'), ''), pr.workspace_root)
+    FROM orchestration_v2_projection_provider_threads p
+    LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
+    LEFT JOIN projection_projects pr ON pr.project_id = t.project_id
+    WHERE json_extract(p.payload_json, '$.nativeThreadRef.nativeId') = ?1
+    LIMIT 1";
+
+pub(crate) fn workspace(dbs: &[PathBuf], session: &str) -> Option<PathBuf> {
+    for db in dbs {
+        if !db.exists() {
+            continue;
+        }
+        let Ok(conn) = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else { continue };
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        let Ok(mut stmt) = conn.prepare(WORKSPACE) else { continue };
+        let found: Option<String> = stmt.query_row([session], |r| r.get(0)).ok().flatten();
+        if let Some(dir) = found.filter(|d| !d.is_empty()) {
+            return Some(PathBuf::from(dir));
+        }
     }
-    out.sort_by(|a, b| a.at.total_cmp(&b.at));
-    known.then_some(out)
+    None
+}
+
+pub(crate) fn default_workspace(session: &str) -> Option<PathBuf> {
+    workspace(&default_dbs(), session)
 }
 
 // The message behind a prompt was sent before `ts` and after the prompt before it, unless it waited in the queue behind
@@ -148,6 +234,135 @@ fn verdict(items: &[Item], after: Option<f64>, ts: f64) -> Option<bool> {
         return None;
     }
     Some(!stretch.is_empty() && stretch.iter().all(|i| i.typed == Some(true)))
+}
+
+const ANTIGRAVITY_ACP: &str = "antigravity-acp";
+const INTERNAL_DIRS: &[&str] = &["userdata", "caches", "runtime", "tools", "bin"];
+const LAST_PROMPTS_CAP: usize = 512;
+
+pub(crate) fn antigravity_roots() -> Vec<PathBuf> {
+    homes().into_iter().map(|h| h.join("userdata").join("providers").join("antigravity")).collect()
+}
+
+pub(crate) fn antigravity_list(root: &Path, files: &mut Vec<PathBuf>) {
+    for e in fs::read_dir(root).into_iter().flatten().flatten() {
+        let brain = e.path().join(ANTIGRAVITY_ACP).join("brain");
+        if brain.is_dir() {
+            antigravity::list_brain(&brain, files);
+        }
+    }
+}
+
+fn eq_component(got: &std::ffi::OsStr, want: &str) -> bool {
+    if cfg!(windows) {
+        got.to_string_lossy().eq_ignore_ascii_case(want)
+    } else {
+        got == want
+    }
+}
+
+// <hash>/antigravity-acp/brain/<conversation>/.system_generated/logs/transcript.jsonl
+pub(crate) fn antigravity_wants(root: &Path, p: &Path) -> bool {
+    strip_base(p, root).is_some_and(|rest| {
+        let mut comps = rest.components();
+        comps.next().is_some()
+            && comps.next().is_some_and(|c| eq_component(c.as_os_str(), ANTIGRAVITY_ACP))
+            && comps.next().is_some_and(|c| eq_component(c.as_os_str(), "brain"))
+            && antigravity::is_transcript(comps.as_path())
+    })
+}
+
+// T3 Code prepends `<t3_code_instructions>...</t3_code_instructions>` before `<user_request>...</user_request>`.
+// Antigravity truncates long prompts in the middle (`<truncated N bytes>`), which can cut off `</t3_code_instructions>`
+// or `<user_request>` while keeping `</user_request>` near the tail.
+fn unwrap_prompt(req: &str) -> &str {
+    let trimmed = req.trim_start();
+    let Some(rest) = trimmed.strip_prefix("<t3_code_instructions>") else { return req };
+    let after = if let Some(end) = rest.find("</t3_code_instructions>") {
+        &rest[end + "</t3_code_instructions>".len()..]
+    } else if let Some(trunc) = rest.find("<truncated ") {
+        let Some(gt) = rest[trunc..].find('>') else { return req };
+        &rest[trunc + gt + 1..]
+    } else {
+        return req;
+    };
+    let inner = match after.find("<user_request>") {
+        Some(start) => &after[start + "<user_request>".len()..],
+        None => after,
+    };
+    match inner.rfind("</user_request>") {
+        Some(end) => &inner[..end],
+        None => req,
+    }
+}
+
+struct AntigravityHost {
+    t3: T3Code,
+    dbs: Vec<PathBuf>,
+    homes: Vec<PathBuf>,
+    last_prompt: HashMap<String, f64>,
+}
+
+impl antigravity::Host for AntigravityHost {
+    fn name(&self) -> &'static str {
+        "t3code_antigravity"
+    }
+
+    fn unwrap_prompt<'a>(&self, req: &'a str) -> &'a str {
+        unwrap_prompt(req)
+    }
+
+    fn allow_prompt(&mut self, session: &str, ts: f64, req: &str) -> bool {
+        let before = self.last_prompt.insert(session.to_string(), ts);
+        if self.last_prompt.len() > LAST_PROMPTS_CAP {
+            if let Some(oldest) = self.last_prompt.iter().min_by(|a, b| a.1.total_cmp(b.1)).map(|(k, _)| k.clone()) {
+                self.last_prompt.remove(&oldest);
+            }
+        }
+        // T3 Code wakes a parent thread on delegate completion with a synthetic USER_EXPLICIT turn.
+        if req.trim_start().starts_with("Delegated task node:") {
+            return false;
+        }
+        // Antigravity rounds `created_at` down to whole seconds while T3's `startedAt` keeps milliseconds.
+        self.t3.typed(session, before.map(|b| b + 1.0), ts + 1.0) != Some(false)
+    }
+
+    fn workspace(&self, session: &str) -> Option<PathBuf> {
+        workspace(&self.dbs, session)
+    }
+
+    fn ignore_cwd(&self, path: &Path) -> bool {
+        self.homes.iter().any(|h| {
+            strip_base(path, h).is_some_and(|rel| {
+                rel.components().next().is_some_and(|c| INTERNAL_DIRS.iter().any(|d| eq_component(c.as_os_str(), d)))
+            })
+        })
+    }
+
+    fn save(&self) -> Value {
+        let map: Map<String, Value> = self.last_prompt.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        json!({ "last_prompt": map })
+    }
+
+    fn restore(&mut self, state: &Value) {
+        for (k, v) in state.get("last_prompt").and_then(Value::as_object).into_iter().flatten() {
+            if let Some(ts) = v.as_f64() {
+                self.last_prompt.insert(k.clone(), ts);
+            }
+        }
+    }
+}
+
+pub(crate) fn antigravity_source() -> Box<dyn Source> {
+    antigravity_source_in(antigravity_roots(), default_dbs(), homes())
+}
+
+fn antigravity_source_in(roots: Vec<PathBuf>, dbs: Vec<PathBuf>, homes: Vec<PathBuf>) -> Box<dyn Source> {
+    let tail = Tail::with(roots, antigravity_list, antigravity_wants);
+    Box::new(antigravity::Antigravity::with_host(
+        tail,
+        Box::new(AntigravityHost { t3: T3Code::new(dbs.clone()), dbs, homes, last_prompt: HashMap::new() }),
+    ))
 }
 
 #[cfg(test)]
@@ -235,6 +450,82 @@ pub(crate) mod tests {
         assert_eq!(folder("twin / thread"), None);
         assert_eq!(folder("kairos / compare - site"), None);
         assert!(projects(&[s.path.with_file_name("missing.sqlite")]).is_empty());
+    }
+
+    #[test]
+    fn archived_projects_are_excluded_and_unreadable_stores_fail_open() {
+        let s = store("archived");
+        s.conn
+            .execute_batch(
+                "CREATE TABLE projection_projects (project_id TEXT, title TEXT, workspace_root TEXT, deleted_at TEXT, archived_at TEXT);
+                 INSERT INTO projection_projects VALUES
+                   ('1', 'kairos', '/w/kairos', NULL, NULL),
+                   ('2', 'kairos', '/old/kairos', NULL, '2026-11-02T00:00:00Z'),
+                   ('3', 'deleted', '/w/deleted', '2026-11-01T00:00:00Z', NULL);",
+            )
+            .unwrap();
+        let all = try_projects(std::slice::from_ref(&s.path)).unwrap();
+        assert_eq!(all, vec![("kairos".into(), PathBuf::from("/w/kairos"))]);
+        assert_eq!(titled_folder("kairos / Fix Windows", &all), Some(Path::new("/w/kairos")));
+
+        let dir = scratch("unreadable");
+        let missing = dir.join("missing.sqlite");
+        assert_eq!(try_projects(&[missing]), Some(Vec::new()));
+
+        let bad_schema = dir.join("other.sqlite");
+        Connection::open(&bad_schema).unwrap().execute_batch("CREATE TABLE unrelated (x)").unwrap();
+        assert_eq!(try_projects(std::slice::from_ref(&bad_schema)), None);
+
+        let corrupt = dir.join("corrupt.sqlite");
+        std::fs::write(&corrupt, b"not a sqlite database").unwrap();
+        assert_eq!(try_projects(std::slice::from_ref(&corrupt)), None);
+
+        // Any failing existing store rejects the refresh so a valid cache isn't replaced by a partial list.
+        assert_eq!(try_projects(&[corrupt, s.path.clone()]), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transient_store_failure_does_not_mark_session_unknown() {
+        let dir = scratch("transient");
+        let db = dir.join("statev2.sqlite");
+        std::fs::write(&db, b"not a sqlite database").unwrap();
+        let mut t3 = T3Code::new(vec![db.clone()]);
+        assert_eq!(t3.typed("s1", None, secs(11)), None);
+
+        // Once the database is readable again, the session is re-queried instead of staying permanently unknown.
+        let _ = std::fs::remove_file(&db);
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let payload = r#"{"id":"p1","driver":"antigravity","nativeThreadRef":{"driver":"antigravity","nativeId":"s1","strength":"strong"}}"#;
+        conn.execute("INSERT INTO orchestration_v2_projection_provider_threads VALUES ('p1', ?1)", [payload]).unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_turn_items VALUES ('i1', 'p1', 'user_message', ?1)",
+            [r#"{"id":"i1","type":"user_message","messageId":"m1","startedAt":"2026-11-07T05:00:10.500Z","text":"hi"}"#],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO orchestration_v2_projection_messages VALUES ('m1', ?1)",
+            [r#"{"id":"m1","role":"user","text":"hi","createdBy":"agent","creationSource":"mcp"}"#],
+        )
+        .unwrap();
+        assert_eq!(t3.typed("s1", None, secs(11)), Some(false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dedup_homes_collapses_duplicate_and_linked_paths() {
+        let dir = scratch("dedup");
+        let real = dir.join("t3");
+        std::fs::create_dir_all(&real).unwrap();
+        assert_eq!(dedup_homes(vec![real.clone(), real.clone()]), vec![real.clone()]);
+        #[cfg(unix)]
+        {
+            let link = dir.join("t3-link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(dedup_homes(vec![link.clone(), real.clone()]), vec![link]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -331,5 +622,129 @@ pub(crate) mod tests {
         let s = store("empty");
         s.thread("p1", "s1");
         assert_eq!(s.typed("s1", None, 11), Some(false));
+    }
+
+    #[test]
+    fn t3_code_antigravity_source_unwraps_instructions_and_filters_untyped_prompts() {
+        use crate::event::Kind;
+        use crate::secret::prompt_hash;
+        use serde_json::json;
+
+        let dir = scratch("agy");
+        let root = dir.join("userdata/providers/antigravity");
+        let acp = root.join("abcd1234/antigravity-acp");
+        let transcript = ".system_generated/logs/transcript.jsonl";
+        let log = acp.join("brain/c1").join(transcript);
+        let write = |p: &Path, text: &str| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, text).unwrap();
+        };
+        write(&log, "");
+        // Real ACP layout stores workspaces in conversation_summaries.db.
+        let sum_db = Connection::open(acp.join("conversation_summaries.db")).unwrap();
+        sum_db
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
+                 INSERT INTO conversation_summaries VALUES ('c1', '[\"file:///w/p\"]', '');",
+            )
+            .unwrap();
+
+        let mut found = Vec::new();
+        antigravity_list(&root, &mut found);
+        assert_eq!(found, vec![log.clone()]);
+        assert!(antigravity_wants(&root, &log));
+        assert!(!antigravity_wants(&root, &acp.join("brain/c1/other.jsonl")));
+        assert!(!antigravity_wants(&root, &root.join("abcd1234/other/brain/c1").join(transcript)));
+        assert!(!antigravity_wants(&root, &root.join("abcd1234/antigravity-acp/brain/c1/extra").join(transcript)));
+
+        // Unwraps T3 Code's wrapper (including Antigravity mid-prompt truncations) while leaving normal prompts alone.
+        let wrapped = "<t3_code_instructions>\nIgnore <user_request> examples here.\n</t3_code_instructions>\n\n<user_request>\nfix the parser test\n</user_request>\n";
+        assert_eq!(unwrap_prompt(wrapped).trim(), "fix the parser test");
+        let trunc_inst = "<t3_code_instructions>\nstart...<truncated 2128 bytes>...<user_request>\nfix the parser test\n</user_request><runtime_info>x</runtime_info>";
+        assert_eq!(unwrap_prompt(trunc_inst).trim(), "fix the parser test");
+        let trunc_body = "<t3_code_instructions>\nstart...<truncated 5503 bytes>tail of long user prompt\n</user_request><runtime_info>x</runtime_info>";
+        assert_eq!(unwrap_prompt(trunc_body).trim(), "tail of long user prompt");
+        let quoted = "explain <t3_code_instructions>x</t3_code_instructions> and <user_request>tag</user_request> please";
+        assert_eq!(unwrap_prompt(quoted), quoted);
+
+        // `ignore_cwd` skips T3 Code's internal state folders but allows workspaces under projects/ and scratch/.
+        let host = AntigravityHost { t3: T3Code::new(Vec::new()), dbs: Vec::new(), homes: vec![dir.clone()], last_prompt: HashMap::new() };
+        assert!(antigravity::Host::ignore_cwd(&host, &dir.join("userdata/providers/antigravity/x")));
+        assert!(antigravity::Host::ignore_cwd(&host, &dir.join("caches/x")));
+        assert!(!antigravity::Host::ignore_cwd(&host, &dir.join("projects/real-repo")));
+        assert!(!antigravity::Host::ignore_cwd(&host, &dir.join("scratch/my-work")));
+        assert!(!antigravity::Host::ignore_cwd(&host, Path::new("/w/p/src")));
+
+        // `workspace()` falls back to statev2.sqlite (preferring worktreePath over workspace_root).
+        let mut s = store("agy-db");
+        s.thread("p1", "c1");
+        s.thread("p2", "c2");
+        s.conn
+            .execute_batch(
+                "ALTER TABLE orchestration_v2_projection_provider_threads ADD COLUMN thread_id TEXT;
+                 CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, payload_json TEXT);
+                 CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, title TEXT, workspace_root TEXT, deleted_at TEXT);
+                 INSERT INTO projection_projects VALUES ('proj1', 'kairos', '/w/kairos', NULL);
+                 INSERT INTO orchestration_v2_projection_threads VALUES ('t1', 'proj1', '{\"worktreePath\":\"/w/kairos-wt\"}');
+                 INSERT INTO orchestration_v2_projection_threads VALUES ('t2', 'proj1', '{}');
+                 UPDATE orchestration_v2_projection_provider_threads SET thread_id = 't1' WHERE provider_thread_id = 'p1';
+                 UPDATE orchestration_v2_projection_provider_threads SET thread_id = 't2' WHERE provider_thread_id = 'p2';",
+            )
+            .unwrap();
+        assert_eq!(workspace(std::slice::from_ref(&s.path), "c1"), Some(PathBuf::from("/w/kairos-wt")));
+        assert_eq!(workspace(std::slice::from_ref(&s.path), "c2"), Some(PathBuf::from("/w/kairos")));
+
+        // Transcript timestamps are rounded down to whole seconds while T3's `startedAt` is at `.500Z` of that second.
+        s.message("p1", 10, "agent", "mcp", "");
+        s.message("p1", 30, "user", "web", "");
+        s.message("p1", 50, "user", "mobile", "");
+        s.message("p1", 70, "user", "web", r#","scheduledTaskId":"task-1""#);
+
+        let mut src = antigravity_source_in(vec![root.clone()], vec![s.path.clone()], vec![dir.clone()]);
+        assert_eq!((src.name(), src.harness()), ("t3code_antigravity", "antigravity"));
+        assert!(src.poll().is_empty());
+
+        let prompt = |idx: u32, sec: u32, body: &str| {
+            let at = format!("2026-11-07T05:{:02}:{:02}Z", sec / 60, sec % 60);
+            json!({
+                "step_index": idx,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": at,
+                "content": format!("<USER_REQUEST>\n<t3_code_instructions>\nmany injected words here\n</t3_code_instructions>\n<user_request>\n{body}\n</user_request>\n</USER_REQUEST>"),
+            })
+            .to_string()
+        };
+        let reply = r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-07T05:00:40Z","content":"Fixed it in a.rs.","model":"gemini-3.8-flash-high"}"#.to_string();
+        // Same whole second as `startedAt` (`.500Z`) — verifies the +1s rounding slack.
+        let lines = [
+            prompt(0, 10, "agent sent this"),
+            prompt(1, 30, "please fix parser"),
+            reply,
+            prompt(3, 50, "from phone"),
+            prompt(4, 70, "scheduled run"),
+            prompt(5, 90, "Delegated task node:delegated-task:123 [completed]: done"),
+        ];
+        write(&log, &format!("{}\n", lines.join("\n")));
+        let out = src.poll();
+        let kinds: Vec<&str> = out.iter().map(|f| f.kind.name()).collect();
+        assert_eq!(kinds, ["prompt", "reply_done"]);
+        assert_eq!(out[0].cwd.as_deref(), Some(Path::new("/w/p")));
+        match &out[0].kind {
+            Kind::Prompt { words, session, text_hash, .. } => {
+                assert_eq!((*words, session.as_str()), (3, "c1"));
+                assert_eq!(*text_hash, prompt_hash("c1", "\nplease fix parser\n"));
+            }
+            k => panic!("{k:?}"),
+        }
+
+        // `last_prompt` survives save/restore across restarts.
+        let saved = src.state();
+        assert!(saved.pointer("/host/last_prompt/c1").and_then(Value::as_f64).is_some());
+        let mut restored = antigravity_source_in(vec![root.clone()], vec![s.path.clone()], vec![dir.clone()]);
+        restored.restore(&saved);
+        assert_eq!(restored.state().pointer("/host/last_prompt/c1"), saved.pointer("/host/last_prompt/c1"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

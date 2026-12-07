@@ -39,7 +39,7 @@ pub fn project_from_files(path: &Path) -> Option<Project> {
 fn project_in(path: &Path, home: Option<&Path>, open: impl Fn(&Path) -> Option<Project>) -> Option<Project> {
     let start = if path.is_file() { path.parent()? } else { path };
     // A home folder kept in git (dotfiles) is no project, and the folders in it are as if it weren't.
-    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| home != Some(r)) else {
+    let Some(root) = start.ancestors().find(|a| a.join(".git").exists()).filter(|&r| home.is_none_or(|h| !same_path(r, h))) else {
         let plain = home.and_then(|h| folder_project(start, h));
         if let Some((p, true)) = plain {
             return Some(p);
@@ -65,8 +65,38 @@ pub fn own_folder(root: &Path) -> bool {
     dirs::home_dir().is_some_and(|home| in_home(root, &home) || home.canonicalize().is_ok_and(|real| in_home(root, &real)))
 }
 
+pub(crate) fn strip_base<'a>(path: &'a Path, base: &Path) -> Option<&'a Path> {
+    strip_base_in(path, base, cfg!(windows))
+}
+
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    strip_base(a, b).is_some_and(|rest| rest.as_os_str().is_empty())
+}
+
+fn norm_part(s: &str) -> String {
+    let s = s.strip_prefix(r"\\?\").unwrap_or(s);
+    if let Some(unc) = s.strip_prefix("UNC\\").or_else(|| s.strip_prefix("unc\\")) {
+        format!(r"\\{}", unc.to_lowercase())
+    } else {
+        s.to_lowercase()
+    }
+}
+
+fn strip_base_in<'a>(path: &'a Path, base: &Path, ignore_case: bool) -> Option<&'a Path> {
+    let mut parts = path.components();
+    for want in base.components() {
+        let got = parts.next()?;
+        let same = got == want
+            || (ignore_case && norm_part(&got.as_os_str().to_string_lossy()) == norm_part(&want.as_os_str().to_string_lossy()));
+        if !same {
+            return None;
+        }
+    }
+    Some(parts.as_path())
+}
+
 fn in_home(root: &Path, home: &Path) -> bool {
-    root.strip_prefix(home).is_ok_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
+    strip_base(root, home).is_some_and(|rel| !rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')))
 }
 
 /// Where a tool keeps its own files: a hidden folder in home (plugins, version managers), the temp folders a runner like bunx
@@ -94,7 +124,7 @@ pub fn tool_folder(root: &Path) -> bool {
 }
 
 fn tool_folder_in(root: &Path, homes: &[PathBuf], roots: &[PathBuf]) -> bool {
-    homes.iter().any(|h| root.starts_with(h) && !in_home(root, h)) || roots.iter().any(|b| under(root, b))
+    homes.iter().any(|h| strip_base(root, h).is_some() && !in_home(root, h)) || roots.iter().any(|b| under(root, b))
 }
 
 fn under(root: &Path, base: &Path) -> bool {
@@ -121,7 +151,7 @@ pub fn git_config(root: &Path) -> Option<PathBuf> {
 // No git: the topmost folder under home with a project marker file (true), else the direct child of a code folder like
 // ~/Projects (false).
 fn folder_project(start: &Path, home: &Path) -> Option<(Project, bool)> {
-    let rel = start.strip_prefix(home).ok()?;
+    let rel = strip_base(start, home)?;
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
@@ -492,6 +522,25 @@ mod tests {
         let synced = [home.clone(), home.join("OneDrive"), home.join("OneDrive/Documents")];
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/game/src"), &synced), Some(home.join("OneDrive/game")));
         assert_eq!(loose_root(Path::new("/home/ada/OneDrive/Documents/game"), &synced), Some(home.join("OneDrive/Documents/game")));
+    }
+
+    #[test]
+    fn strip_base_matches_case_insensitively_and_preserves_remainder_casing() {
+        assert_eq!(
+            strip_base_in(Path::new("c:/Users/ada/Projects/MyApp"), Path::new("C:/Users/Ada"), true),
+            Some(Path::new("Projects/MyApp"))
+        );
+        assert_eq!(
+            strip_base_in(Path::new("/HOME/ADA/Projects/MyApp"), Path::new("/home/ada"), true),
+            Some(Path::new("Projects/MyApp"))
+        );
+        assert_eq!(strip_base_in(Path::new("/home/ada"), Path::new("/HOME/ADA"), true), Some(Path::new("")));
+        assert_eq!(strip_base_in(Path::new("/home/Üser/Projects/MyApp"), Path::new("/home/üser"), true), Some(Path::new("Projects/MyApp")));
+        assert_eq!(norm_part(r"\\?\C:"), norm_part("c:"));
+        assert_eq!(norm_part(r"\\?\UNC\Host\Share"), norm_part(r"\\host\share"));
+        assert_eq!(strip_base_in(Path::new("/home/adam/Projects/MyApp"), Path::new("/home/ada"), true), None);
+        assert_eq!(strip_base_in(Path::new("/home"), Path::new("/home/ada"), true), None);
+        assert_eq!(strip_base_in(Path::new("/HOME/ADA/Projects/MyApp"), Path::new("/home/ada"), false), None);
     }
 
     #[cfg(windows)]

@@ -95,13 +95,17 @@ const T3_PROJECTS_FOR: Duration = Duration::from_secs(20);
 fn t3_projects() -> Vec<(String, PathBuf)> {
     static READ: Mutex<Option<(Instant, Vec<(String, PathBuf)>)>> = Mutex::new(None);
     let mut read = READ.lock().unwrap_or_else(|e| e.into_inner());
-    match &*read {
-        Some((at, projects)) if at.elapsed() < T3_PROJECTS_FOR => projects.clone(),
-        _ => {
-            let projects = t3code::projects(&t3code::default_dbs());
+    if let Some((at, projects)) = &*read {
+        if at.elapsed() < T3_PROJECTS_FOR {
+            return projects.clone();
+        }
+    }
+    match t3code::try_projects(&t3code::default_dbs()) {
+        Some(projects) => {
             *read = Some((Instant::now(), projects.clone()));
             projects
         }
+        None => read.as_ref().map(|(_, projects)| projects.clone()).unwrap_or_default(),
     }
 }
 
@@ -1090,6 +1094,7 @@ mod tests {
     #[test]
     fn titles_matter_for_browsers_editors_and_agent_apps_only() {
         assert!(titles_matter("firefox", "") && titles_matter("code", "") && titles_matter("", "jetbrains-idea") && titles_matter("antigravity", ""));
+        assert!(titles_matter(&normalize("T3 Code (Beta).exe"), "") && titles_matter(&normalize("T3 Code.exe"), ""));
         assert!(!titles_matter("foot", "foot") && !titles_matter("bash", ""));
     }
 

@@ -67,6 +67,7 @@ pub fn all() -> Vec<Box<dyn Source>> {
         Box::new(opencode::OpenCode::new(opencode::default_db())),
         Box::new(opencode::OpenCode::named("kilo_cli", "kilo", opencode::kilo_db())),
         Box::new(antigravity::Antigravity::new(antigravity::default_roots())),
+        t3code::antigravity_source(),
         Box::new(copilot::Copilot::new(copilot::default_roots())),
         Box::new(copilot_cli::CopilotCli::new(copilot_cli::default_roots())),
         Box::new(cursor::Cursor::new(cursor::default_roots())),

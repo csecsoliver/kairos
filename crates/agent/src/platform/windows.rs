@@ -29,7 +29,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowTextW, GetWindowThreadProcessId, GW_OWNER,
 };
 
-use crate::classify::{classify_with, is_agent_title, is_console_host, normalize, prompt_folder, Classified, Procs, Tree, CONSOLE_WINDOW};
+use crate::classify::{
+    classify_with, is_agent_title, is_console_host, normalize, prompt_folder, titles_matter, Classified, Procs, Tree, CONSOLE_WINDOW,
+};
 use crate::diag::diag;
 use crate::platform::tabs::{ActiveTabs, Tab};
 use crate::platform::{Backends, Foreground, InputWatch, Sinks};
@@ -63,7 +65,7 @@ struct Handle(HANDLE);
 impl Handle {
     fn open(pid: u32, access: u32) -> Option<Handle> {
         let h = unsafe { OpenProcess(access, 0, pid) };
-        (!h.is_null()).then_some(Handle(h))
+        (!h.is_null()).then(|| Handle(h))
     }
 }
 
@@ -228,6 +230,13 @@ fn image_path(h: &Handle) -> Option<PathBuf> {
     let mut len = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(h.0, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) };
     (ok != 0).then(|| PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+}
+
+fn exe_name(pid: u32) -> String {
+    Handle::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+        .and_then(|h| image_path(&h))
+        .and_then(|p| p.file_name().map(|n| normalize(&n.to_string_lossy())))
+        .unwrap_or_default()
 }
 
 fn reads(host: &Handle) -> Option<u64> {
@@ -411,18 +420,36 @@ pub fn spawn(sinks: Sinks) -> Backends {
     Backends { focus: "GetForegroundWindow", idle }
 }
 
+type FocusKey = (usize, u32, bool, Option<(String, String)>, Option<String>, Vec<u32>);
+
+// A WSL shell's folder is only in its title, so a cd there changes nothing else; browsers, editors and agent apps
+// (like T3 Code, which shows every project in one window) also name their tab or project in the title. Console
+// windows owned directly by an agent CLI (`codex`, `hermes`, `opencode`) are terminals, not agent apps.
+fn focus_key(hwnd: usize, f: &Foreground, exe: &str) -> FocusKey {
+    let folder = prompt_folder(&f.title).map(|(host, path)| (host.to_owned(), path));
+    let track_title = f.wclass != CONSOLE_WINDOW && titles_matter(exe, &f.wclass.to_lowercase());
+    let title = track_title.then(|| f.title.clone());
+    (hwnd, f.pid, is_agent_title(&f.title), folder, title, f.sessions.clone())
+}
+
 fn focus(out: Sender<Option<Foreground>>) {
     let mut buf = [0u16; 512];
     let mut sessions = Sessions::default();
     let mut seen = None;
+    let mut cached_exe: Option<(u32, String)> = None;
     loop {
         let consoles = pseudo_consoles();
         sessions.poll(&consoles);
         let fg = foreground(&mut buf, &sessions, &consoles);
-        // A WSL shell's folder is only in its title, so a cd there changes nothing else.
         let key = fg.as_ref().map(|(hwnd, f)| {
-            let folder = prompt_folder(&f.title).map(|(host, path)| (host.to_owned(), path));
-            (*hwnd, f.pid, is_agent_title(&f.title), folder, f.sessions.clone())
+            let exe = match &cached_exe {
+                Some((pid, name)) if *pid == f.pid => name.as_str(),
+                _ => {
+                    cached_exe = Some((f.pid, exe_name(f.pid)));
+                    cached_exe.as_ref().map_or("", |(_, name)| name.as_str())
+                }
+            };
+            focus_key(*hwnd, f, exe)
         });
         if key != seen {
             seen = key;
@@ -509,6 +536,24 @@ mod tests {
         let mut snap = Snapshot::default();
         snap.refresh();
         snap
+    }
+
+    #[test]
+    fn focus_key_tracks_titles_when_they_matter() {
+        let fg = |title: &str| Foreground { pid: 10, wclass: String::new(), title: title.into(), sessions: Vec::new(), window: 1 };
+        let key = |exe: &str, title: &str| focus_key(1, &fg(title), exe);
+
+        assert_ne!(key(&normalize("T3 Code (Beta).exe"), "T3 Code (Beta)"), key(&normalize("T3 Code (Beta).exe"), "kairos / Fix Windows"));
+        assert_ne!(key(&normalize("T3 Code (Beta).exe"), "kairos / Thread A"), key(&normalize("T3 Code (Beta).exe"), "other / Thread B"));
+        assert_ne!(key("code", "a.rs - one - Visual Studio Code"), key("code", "a.rs - two - Visual Studio Code"));
+        assert_ne!(key("chrome", "Docs - Google Chrome"), key("chrome", "Claude - Google Chrome"));
+
+        assert_eq!(key("windowsterminal", "PowerShell"), key("windowsterminal", "cargo build"));
+        assert_ne!(key("windowsterminal", "PowerShell"), key("windowsterminal", "✳ Claude Code"));
+        assert_ne!(key("windowsterminal", "ada@desk: ~/one"), key("windowsterminal", "ada@desk: ~/two"));
+
+        let console = |title: &str| Foreground { pid: 10, wclass: CONSOLE_WINDOW.into(), title: title.into(), sessions: Vec::new(), window: 1 };
+        assert_eq!(focus_key(1, &console("running"), "codex"), focus_key(1, &console("done"), "codex"));
     }
 
     #[test]

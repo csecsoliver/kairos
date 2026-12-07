@@ -46,6 +46,12 @@ pub fn all() -> Vec<Box<dyn Reader>> {
         Box::new(codex::Codex::new(sources::codex::default_roots())),
         Box::new(opencode::OpenCode::new(sources::opencode::default_db())),
         Box::new(antigravity::Antigravity::new(sources::antigravity::default_roots())),
+        Box::new(antigravity::Antigravity::with(
+            sources::t3code::antigravity_roots(),
+            sources::t3code::antigravity_list,
+            sources::t3code::antigravity_wants,
+            Some(sources::t3code::default_workspace),
+        )),
     ]
 }
 
